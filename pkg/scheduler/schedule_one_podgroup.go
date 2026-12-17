@@ -342,11 +342,11 @@ func (sched *Scheduler) podGroupCycle(ctx context.Context, schedFwk framework.Fr
 	rootStatus := pgResults[rootPodGroupInfo.PodGroupInfo.GetKey()].status
 	var completePGResults map[fwk.EntityKey]*PodGroupScheduledResult
 	if rootPodGroupInfo.GetType() == fwk.CompositePodGroupKeyType {
-		completePGResults = completeCompositePodGroupAlgorithmResult(ctx, rootPodGroupInfo, podGroupCycleState, pgResults)
+		completePGResults = CompleteCompositePodGroupAlgorithmResult(ctx, rootPodGroupInfo, podGroupCycleState, pgResults)
 	} else {
 		// pgResults has exactly 1 element.
 		queuedPodInfos := rootPodGroupInfo.PodInfosForGroup(rootPodGroupInfo.PodGroupInfo.GetKey())
-		result := completePodGroupAlgorithmResult(ctx, queuedPodInfos, podGroupCycleState, pgResults[rootPodGroupInfo.PodGroupInfo.GetKey()])
+		result := CompletePodGroupAlgorithmResult(ctx, queuedPodInfos, podGroupCycleState, pgResults[rootPodGroupInfo.PodGroupInfo.GetKey()])
 		completePGResults = map[fwk.EntityKey]*PodGroupScheduledResult{rootPodGroupInfo.PodGroupInfo.GetKey(): result}
 	}
 
@@ -363,8 +363,13 @@ func (sched *Scheduler) podGroupCycle(ctx context.Context, schedFwk framework.Fr
 	sched.submitPodGroupAlgorithmResult(ctx, schedFwk, podGroupCycleState, rootPodGroupInfo, completePGResults, start, rootStatus)
 }
 
-// completePodGroupAlgorithmResult ensures that the PodGroupScheduledResult contains the same number of podResults as there are queued pods in the pod group.
-func completePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*framework.QueuedPodInfo, podGroupState *framework.CycleState, podGroupResult *PodGroupScheduledResult) *PodGroupScheduledResult {
+// CompletePodGroupAlgorithmResult ensures that podGroupResult contains a PodScheduledResult for
+// every pod in queuedPodInfos, updating and returning podGroupResult in place.
+// Existing entries are assumed to match a prefix of queuedPodInfos and are left unchanged, even
+// when the pod group itself failed. Remaining skipped pods are populated with a clone of the pod
+// group's status, or an error status referencing the parent pod group when the pod group failed
+// with an error.
+func CompletePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*framework.QueuedPodInfo, podGroupState *framework.CycleState, podGroupResult *PodGroupScheduledResult) *PodGroupScheduledResult {
 	numInResult := len(podGroupResult.podResults)
 	numInQueue := len(queuedPodInfos)
 	if numInResult == numInQueue {
@@ -390,15 +395,17 @@ func completePodGroupAlgorithmResult(ctx context.Context, queuedPodInfos []*fram
 	return podGroupResult
 }
 
-// completeCompositePodGroupAlgorithmResult post-processes scheduling results for a composite pod group.
-// It ensures that every pod in every subgroup has a fully populated status and that failure statuses
-// are propagated down the tree before finalizing the cycle.
-func completeCompositePodGroupAlgorithmResult(ctx context.Context, rootPodGroupInfo *framework.QueuedPodGroupInfo, rootCycleState *framework.CycleState, pgResults map[fwk.EntityKey]*PodGroupScheduledResult) map[fwk.EntityKey]*PodGroupScheduledResult {
+// CompleteCompositePodGroupAlgorithmResult post-processes scheduling results for a composite pod
+// group, updating and returning pgResults in place.
+// It propagates failure statuses down the hierarchy (adding entries for skipped subgroups) and
+// calls CompletePodGroupAlgorithmResult for each pod group with queued pods so that every queued
+// pod has a result entry.
+func CompleteCompositePodGroupAlgorithmResult(ctx context.Context, rootPodGroupInfo *framework.QueuedPodGroupInfo, rootCycleState *framework.CycleState, pgResults map[fwk.EntityKey]*PodGroupScheduledResult) map[fwk.EntityKey]*PodGroupScheduledResult {
 	completeCompositePodGroupAlgorithmResultMap(rootPodGroupInfo.PodGroupInfo, pgResults, nil)
 	for pgKey, queuedPodInfos := range rootPodGroupInfo.ForEachGroupAndPodInfos() {
 		pgResult := pgResults[pgKey]
 		// Ensure podResults has an entry for each pod in the pod group with a status.
-		completePodGroupAlgorithmResult(ctx, queuedPodInfos, rootCycleState, pgResult)
+		CompletePodGroupAlgorithmResult(ctx, queuedPodInfos, rootCycleState, pgResult)
 	}
 	return pgResults
 }
@@ -599,7 +606,7 @@ func (sched *Scheduler) submitPodGroupResult(ctx context.Context, schedFwk frame
 		logger.Error(fmt.Errorf("some pods were not processed"), "scheduling error for pod group", "podGroup", klog.KObj(pgi))
 		podGroupResult.status = fwk.NewStatus(fwk.Error, "scheduling error for pod group, some pods were not processed")
 		podGroupResult.podResults = nil
-		completePodGroupAlgorithmResult(ctx, queuedPodInfos, podGroupState, podGroupResult)
+		CompletePodGroupAlgorithmResult(ctx, queuedPodInfos, podGroupState, podGroupResult)
 	}
 	var scheduledPods, unschedulablePods int
 	for i, pInfo := range queuedPodInfos {
